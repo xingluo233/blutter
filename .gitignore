@@ -15,3 +15,5 @@ pyrightconfig.json
 *.so
 *.dll
 *.lib
+.venv
+uv.lock
