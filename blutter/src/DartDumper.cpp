@@ -25,6 +25,48 @@ static std::unordered_map<std::string, std::string> OP_MAP {
 	{ "&", "LAnd" }, { "|", "LOr" }, { "^", "xor" }, { "~", "not" }, {">>", "shar"}, {"<<", "shal"}, {">>", "shr"}
 };
 
+static std::string escapePyString(const std::string& text)
+{
+	std::string out;
+	out.reserve(text.size());
+	for (char c : text) {
+		switch (c) {
+		case '\\': out += "\\\\"; break;
+		case '"': out += "\\\""; break;
+		case '\n': out += "\\n"; break;
+		case '\r': out += "\\r"; break;
+		case '\t': out += "\\t"; break;
+		default: out += c; break;
+		}
+	}
+	return out;
+}
+
+static std::string escapeIdaBlockComment(const std::string& text)
+{
+	std::string out = text;
+	size_t pos = 0;
+	while ((pos = out.find("*/", pos)) != std::string::npos) {
+		out.replace(pos, 2, "* /");
+		pos += 3;
+	}
+	pos = 0;
+	while ((pos = out.find("/*", pos)) != std::string::npos) {
+		out.replace(pos, 2, "/ *");
+		pos += 3;
+	}
+	// IDA's C parser fails on very long member comments (tested on IDA 9.5:
+	//   ~32KB is accepted, ~35KB fails). Keep a safe margin.
+	constexpr size_t maxCommentLength = 30000;
+	if (out.size() > maxCommentLength) {
+		size_t cut = maxCommentLength;
+		while (cut > 0 && (static_cast<unsigned char>(out[cut]) & 0xC0) == 0x80)
+			--cut;
+		out = out.substr(0, cut) + "...";
+	}
+	return out;
+}
+
 static std::string getFunctionName4Ida(const DartFunction& dartFn, const std::string& cls_prefix)
 {
 	auto fnName = dartFn.Name();
@@ -87,7 +129,9 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 	std::filesystem::create_directory(outDir);
 	std::ofstream of((outDir / "addNames.py").string());
 	of << "import ida_funcs\n";
-	of << "import idaapi\n\n";
+	of << "import ida_name\n";
+	of << "import ida_typeinf\n";
+	of << "import idc\n\n";
 
 	for (auto lib : app.libs) {
 		std::string lib_prefix = lib->GetName();
@@ -100,15 +144,15 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 				if (fnSize > 0) {
 					of << std::format("ida_funcs.add_func({:#x}, {:#x})\n", ep, ep + fnSize);
 				}
-				of << std::format("idaapi.set_name({:#x}, \"{}_{}::{}_{:x}\")\n", ep, lib_prefix, cls_prefix, name.c_str(), ep);
+				of << std::format("ida_name.set_name({:#x}, \"{}\", ida_name.SN_NOWARN)\n", ep, escapePyString(std::format("{}_{}::{}_{:x}", lib_prefix, cls_prefix, name, ep)));
 				if (dartFn->HasMorphicCode()) {
 					const auto payloadAddr = dartFn->PayloadAddress();
 					const auto morphicAddr = dartFn->MonomorphicAddress();
 					if (payloadAddr != 0 && payloadAddr != ep) {
-						of << std::format("idaapi.set_name({:#x}, \"{}_{}::{}_{:x}_miss\")\n", payloadAddr, lib_prefix, cls_prefix, name.c_str(), ep);
+						of << std::format("ida_name.set_name({:#x}, \"{}\", ida_name.SN_NOWARN)\n", payloadAddr, escapePyString(std::format("{}_{}::{}_{:x}_miss", lib_prefix, cls_prefix, name, ep)));
 					}
 					if (morphicAddr != 0 && morphicAddr != ep && morphicAddr != payloadAddr) {
-						of << std::format("idaapi.set_name({:#x}, \"{}_{}::{}_{:x}_check\")\n", morphicAddr, lib_prefix, cls_prefix, name.c_str(), ep);
+						of << std::format("ida_name.set_name({:#x}, \"{}\", ida_name.SN_NOWARN)\n", morphicAddr, escapePyString(std::format("{}_{}::{}_{:x}_check", lib_prefix, cls_prefix, name, ep)));
 					}
 				}
 			}
@@ -119,37 +163,34 @@ void DartDumper::Dump4Ida(std::filesystem::path outDir)
 		auto stub = item.second;
 		const auto ep = stub->Address();
 		auto name = stub->FullName();
-		std::replace(name.begin(), name.end(), '<', '@');
-		std::replace(name.begin(), name.end(), '>', '@');
-		std::replace(name.begin(), name.end(), ',', '&');
-		std::replace(name.begin(), name.end(), ' ', '_');
-		of << std::format("idaapi.set_name({:#x}, \"{}_{:x}\")\n", ep, name.c_str(), ep);
+		of << std::format("ida_name.set_name({:#x}, \"{}\", ida_name.SN_NOWARN)\n", ep, escapePyString(std::format("{}_{:x}", name, ep)));
 		if (stub->Size() == 0)
 			continue;
 		of << std::format("ida_funcs.add_func({:#x}, {:#x})\n", ep, ep + stub->Size());
 	}
 
 
-	// Note: create struct with a lot of member by ida script is very slow
-	//   use header file then adding comment is much faster
-	auto comments = DumpStructHeaderFile((outDir / "ida_dart_struct.h").string());
+	// Note: struct members and their comments are generated into the header file.
+	//   IDA imports the doxygen member comments (/**< ... */) together with the struct.
+	DumpStructHeaderFile((outDir / "ida_dart_struct.h").string());
 	of << R"CBLOCK(
-import ida_struct
 import os
 def create_Dart_structs():
-	sid1 = idc.get_struc_id("DartThread")
-	if sid1 != idc.BADADDR:
-		return sid1, idc.get_struc_id("DartObjectPool")
+	til = ida_typeinf.get_idati()
+	t1 = ida_typeinf.tinfo_t()
+	t2 = ida_typeinf.tinfo_t()
+	if t1.get_named_type(til, "DartThread") and t2.get_named_type(til, "DartObjectPool"):
+		return t1.get_tid(), t2.get_tid()
 	hdr_file = os.path.join(os.path.dirname(__file__), 'ida_dart_struct.h')
-	idaapi.idc_parse_types(hdr_file, idc.PT_FILE)
-	sid1 = idc.import_type(-1, "DartThread")
-	sid2 = idc.import_type(-1, "DartObjectPool")
-	struc = ida_struct.get_struc(sid2)
+	with open(hdr_file, 'r', encoding='utf-8') as f:
+		decls = f.read()
+	errs = ida_typeinf.parse_decls(til, decls, None, ida_typeinf.HTI_DCL)
+	if errs:
+		print('parse_decls errors:', errs)
+	if not t1.get_named_type(til, "DartThread") or not t2.get_named_type(til, "DartObjectPool"):
+		raise RuntimeError('cannot load Dart structs')
+	return t1.get_tid(), t2.get_tid()
 )CBLOCK";
-	for (const auto& [offset, comment] : comments) {
-		of << "\tida_struct.set_member_cmt(ida_struct.get_member(struc, " << offset << "), '''" << comment << "''', True)\n";
-	}
-	of << "\treturn sid1, sid2\n";
 	of << "thrs, pps = create_Dart_structs()\n";
 
 	of << "print('Applying Thread and Object Pool struct')\n";
@@ -158,7 +199,7 @@ def create_Dart_structs():
 	of << "print('Script finished!')\n";
 }
 
-std::vector<std::pair<intptr_t, std::string>> DartDumper::DumpStructHeaderFile(std::string outFile)
+void DartDumper::DumpStructHeaderFile(std::string outFile)
 {
 	std::ofstream of(outFile);
 
@@ -168,7 +209,7 @@ std::vector<std::pair<intptr_t, std::string>> DartDumper::DumpStructHeaderFile(s
 	for (intptr_t i = 0; i <= max_offset; i += 8) {
 		auto& name = GetThreadOffsetName((int)i);
 		if (name.empty()) {
-			of << "\t__int64 pad" << std::hex << padNo << ";\n";
+			of << "\t__int64 pad" << padNo << ";\n";
 			padNo++;
 		}
 		else {
@@ -181,7 +222,6 @@ std::vector<std::pair<intptr_t, std::string>> DartDumper::DumpStructHeaderFile(s
 	of << "\t__int64 pad0;\n";
 	of << "\t__int64 pad1;\n";
 
-	std::vector<std::pair<intptr_t, std::string>> comments;
 	const auto& pool = app.GetObjectPool();
 	intptr_t num = pool.Length();
 
@@ -191,6 +231,7 @@ std::vector<std::pair<intptr_t, std::string>> DartDumper::DumpStructHeaderFile(s
 		//   so we have to add 1 to make the offset same as offset in the code
 		intptr_t offset = dart::ObjectPool::OffsetFromIndex(i) + 1;
 		std::string name;
+		std::string comment;
 
 		auto objType = pool.TypeAt(i);
 		if (objType == dart::ObjectPool::EntryType::kTaggedObject) {
@@ -217,8 +258,7 @@ std::vector<std::pair<intptr_t, std::string>> DartDumper::DumpStructHeaderFile(s
 			else {
 				// TODO: more meaningful variable name
 				name = std::format("Obj_{:#x}", offset);
-				auto comment = ObjectToString(obj);
-				comments.push_back(std::make_pair(offset, comment));
+				comment = ObjectToString(obj);
 			}
 		}
 		else if (objType == dart::ObjectPool::EntryType::kImmediate) {
@@ -234,12 +274,14 @@ std::vector<std::pair<intptr_t, std::string>> DartDumper::DumpStructHeaderFile(s
 			name = std::format("RAW_{:#x}_{:#x}", pool.RawValueAt(i), offset);
 		}
 
-		of << "\t__int64 " << name << ";\n";
+		of << "\t__int64 " << name;
+		if (!comment.empty()) {
+			of << "; /**< " << escapeIdaBlockComment(comment) << " */";
+		}
+		of << ";\n";
 	}
 
 	of << "} DartObjectPool;\n";
-
-	return comments;
 }
 
 void DartDumper::applyStruct4Ida(std::ostream& of)

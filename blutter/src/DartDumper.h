@@ -9,7 +9,7 @@ public:
 
 	void Dump4Ida(std::filesystem::path outDir);
 
-	std::vector<std::pair<intptr_t, std::string>> DumpStructHeaderFile(std::string outFile);
+	void DumpStructHeaderFile(std::string outFile);
 
 	void DumpCode(const char* out_dir);
 
