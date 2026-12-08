@@ -66,9 +66,46 @@ python3 blutter.py path/to/app/lib/arm64-v8a out_dir --rebuild
 ## Output files
 - **asm/\*** libapp assemblies with symbols
 - **blutter_frida.js** the frida script template for the target application
+- **blutter_splyra.lua** a ready-to-run [Splyra](https://github.com/splyra-dev/Splyra) hook script (see below)
 - **objs.txt** complete (nested) dump of Object from Object Pool
 - **pp.txt** all Dart objects in Object Pool
 
+
+## Splyra Hook Script
+`blutter_splyra.lua` is a self-contained [Splyra](https://github.com/splyra-dev/Splyra) script that
+hooks the analyzed `libapp.so` at runtime and decodes Dart objects with the class and field
+information recovered by B(l)utter.
+
+```bash
+splyra -p com.example.app -s blutter_splyra.lua
+```
+
+The generated script contains:
+- `Classes[cid]` - every class with its instance size, field offsets, field names, unboxed field
+  bitmap and the layout needed to read String / List / Map / Set / Closure / TypedData
+- a compact symbol table (offset, full name, static flag, size and parameter names)
+- a Dart object decoder (Smi, Mint, Double, Bool, String, List, Map, Set, Closure, TypedData and
+  nested instances) that resolves compressed pointers through the Dart heap base in `x28`
+
+Runtime API (global `Blutter` table):
+
+| API | Description |
+| :-- | :-- |
+| `Blutter.hook(nameOrOffset, opts)` | install `Native.attach` on a Dart function; `opts = { args, ret, depth, name, onEnter, onLeave }` |
+| `Blutter.hookAll(pattern, opts, limit)` | hook every function whose full name contains `pattern` |
+| `Blutter.fmt(taggedValue, depth)` | render a Dart tagged value as text |
+| `Blutter.str(value)` / `Blutter.int(value)` | extract a Lua string / integer from a tagged value |
+| `Blutter.arg(ctx, i)` | read the i-th Dart stack argument |
+| `Blutter.sym(offset)` / `Blutter.addr(name)` | symbol lookup |
+| `Blutter.names()` / `Blutter.addrInfo()` | symbol tables |
+
+Notes and limits:
+- Dart AOT must be hooked with `Native.attach`; the generated script never uses `Native.hook`.
+- Splyra allows at most 64 concurrent `attach` hooks. `hookAll` also skips functions smaller than
+  the inline-hook patch size, because patching them would corrupt the neighbouring functions.
+- Apps built with `--obfuscate` expose no readable identifiers. Use the offsets printed in
+  `asm/` or `ida_script/` with `Blutter.hook(0x1234, ...)` instead.
+- `blutter ... --no-splyra-syms` generates the script without the symbol table (smaller file).
 
 ## Directories
 - **bin** contains blutter executables for each Dart version in "blutter_dartvm\<ver\>\_\<os\>\_\<arch\>" format

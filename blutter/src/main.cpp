@@ -3,6 +3,7 @@
 #include "DartDumper.h"
 #include "CodeAnalyzer.h"
 #include "FridaWriter.h"
+#include "SplyraWriter.h"
 #include "args.hxx"
 #include <filesystem>
 
@@ -13,6 +14,7 @@ int main(int argc, char** argv)
 	args::Group reqGrp(parser, "Required arguments", args::Group::Validators::All);
 	args::ValueFlag<std::string> infile(reqGrp, "infile", "libapp file", { 'i', "in" });
 	args::ValueFlag<std::string> outdir(reqGrp, "outdir", "out path", { 'o', "out"});
+	args::Flag noSplyraSyms(parser, "no-splyra-syms", "Do not embed the function symbol table into the generated Splyra script", { "no-splyra-syms" });
 
 	try {
 		parser.ParseCLI(argc, argv);
@@ -56,6 +58,10 @@ int main(int argc, char** argv)
 		std::cout << "Generating Frida script\n";
 		FridaWriter fwriter{ app };
 		fwriter.Create((outDir / "blutter_frida.js").string().c_str());
+
+		std::cout << "Generating Splyra script\n";
+		SplyraWriter swriter{ app };
+		swriter.Create((outDir / "blutter_splyra.lua").string().c_str(), !args::get(noSplyraSyms));
 
 		app.ExitScope();
 	}
